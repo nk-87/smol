@@ -21,6 +21,12 @@
 // this is, the palette says where it is running. The version colour is applied
 // inline so a theme can never override it.
 //
+// There is a third, deliberately hidden axis: failStage. A build can be
+// sabotaged for exactly one Stage, so the same image sails through dev,
+// staging and prod and then fails its smoke check in one production region.
+// That is the "simulate a failure" knob, and what Kargo's auto-rollback
+// policy reacts to.
+//
 // Everything is configurable by flag or environment variable; the flag wins.
 package main
 
@@ -45,6 +51,19 @@ import (
 // value means a new image, new Freight, and a visible change at every Stage
 // the promotion reaches.
 const defaultColor = "dodgerblue"
+
+// failStage names the one Stage this build is sabotaged in. Empty -- the value
+// every real release carries -- means the build is healthy everywhere.
+//
+// When SMOL_STAGE matches, the binary still starts, still renders the page and
+// still answers "/", so the readiness and liveness probes pass and Argo CD
+// reports the Application Healthy. Only "/sha/" changes: it answers 500. That
+// is the endpoint the smol-smoke AnalysisTemplate curls, so the promotion
+// succeeds and then *verification* fails -- the shape of a regression a probe
+// cannot catch, which is the only kind worth demonstrating a rollback for.
+//
+// Set by `make break STAGE=<stage>`; cleared by `make fix`.
+const failStage = ""
 
 // baseCSS is deliberately minimal: layout, and sensible fallbacks for every
 // custom property a theme would set. A Stage with no theme renders black on
@@ -100,6 +119,9 @@ const baseCSS = `
   }
   dt { color: var(--muted); text-align: right; }
   dd { margin: 0; text-align: left; }
+  /* A literal, not a custom property: this has to be legible on a Stage that
+     publishes no palette at all. */
+  dd.degraded { color: #d20f39; font-weight: 700; }
 `
 
 // gitSHA is stamped at build time with -ldflags "-X main.gitSHA=<sha>".
@@ -117,7 +139,9 @@ var themeURLPattern = regexp.MustCompile(`^https://[^\s"'<>]+$`)
 type page struct {
 	Message  string
 	Stage    string
+	Version  string
 	SHA      string
+	Degraded bool
 	Color    template.CSS
 	BaseCSS  template.CSS
 	ThemeURL template.URL
@@ -139,7 +163,7 @@ var tmpl = template.Must(template.New("page").Parse(`<!doctype html>
 {{- end }}
 </head>
 <body>
-  <p class="version">Version: <span style="color: {{ .Color }}">{{ .SHA }}</span></p>
+  <p class="version">Version: <span style="color: {{ .Color }}">{{ .Version }}</span></p>
   <ul class="swatches">
     <li class="swatch red"></li>
     <li class="swatch green"></li>
@@ -151,6 +175,8 @@ var tmpl = template.Must(template.New("page").Parse(`<!doctype html>
   <dl>
     <dt>stage</dt><dd>{{ .Stage }}</dd>
     <dt>release</dt><dd>{{ .Message }}</dd>
+    <dt>commit</dt><dd>{{ .SHA }}</dd>
+    <dt>health</dt><dd{{ if .Degraded }} class="degraded"{{ end }}>{{ if .Degraded }}degraded{{ else }}ok{{ end }}</dd>
   </dl>
 </body>
 </html>
@@ -195,6 +221,8 @@ func main() {
 	message := flag.String("message", env("SMOL_MESSAGE", ""), "release string to display, from the release-infra OpenTofu output")
 	color := flag.String("color", env("SMOL_COLOR", defaultColor), "banner colour: hex or a CSS colour keyword")
 	stage := flag.String("stage", env("SMOL_STAGE", ""), "Kargo Stage this instance is running in")
+	version := flag.String("version", env("SMOL_VERSION", ""),
+		"release version to display; the image tag the promotion rendered, so empty falls back to the commit")
 	themeURL := flag.String("theme-url", env("SMOL_THEME_URL", ""),
 		"stylesheet for this Stage's theme, from the release-infra OpenTofu output")
 	themeCSS := flag.String("theme-css", env("SMOL_THEME_CSS", ""),
@@ -204,6 +232,7 @@ func main() {
 	data := page{
 		Message:  *message,
 		Stage:    *stage,
+		Version:  *version,
 		SHA:      gitSHA,
 		Color:    safeColor(*color),
 		BaseCSS:  template.CSS(baseCSS),
@@ -215,6 +244,17 @@ func main() {
 	}
 	if data.Stage == "" {
 		data.Stage = "unknown"
+	}
+	// Before the Warehouse tracked vX.Y.Z tags the commit *was* the version,
+	// and a bare `go run` still has no image tag to inherit.
+	if data.Version == "" {
+		data.Version = gitSHA
+	}
+	// Compared against the flag, not data.Stage: "unknown" must never match a
+	// sabotaged build, or a local run would look broken.
+	data.Degraded = failStage != "" && *stage == failStage
+	if data.Degraded {
+		log.Printf("SABOTAGED BUILD: stage %s matches failStage, /sha/ will answer 500", *stage)
 	}
 
 	mux := http.NewServeMux()
@@ -232,8 +272,17 @@ func main() {
 	// Kept byte-for-byte compatible with the busybox version: the smol-smoke
 	// AnalysisTemplate curls /sha/ and the project's "Built from" stage link
 	// points at it.
+	//
+	// This is the single endpoint failStage touches. "/" keeps answering 200
+	// so the probes stay green and the Application stays Healthy; the failure
+	// surfaces only in verification.
 	sha := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if data.Degraded {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprintf(w, "git sha: %s\nthis build is known bad in stage %s\n", gitSHA, data.Stage)
+			return
+		}
 		fmt.Fprintf(w, "git sha: %s\n", gitSHA)
 	}
 	mux.HandleFunc("GET /sha", sha)
@@ -251,8 +300,8 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("smol listening on %s (sha=%s stage=%s colour=%s message=%q theme=%q)",
-			*addr, gitSHA, data.Stage, *color, data.Message, data.ThemeURL)
+		log.Printf("smol listening on %s (version=%s sha=%s stage=%s colour=%s message=%q theme=%q degraded=%t)",
+			*addr, data.Version, gitSHA, data.Stage, *color, data.Message, data.ThemeURL, data.Degraded)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}
