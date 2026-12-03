@@ -50,7 +50,7 @@ import (
 // CHANGE THIS LINE TO CUT A RELEASE. It is baked into the image, so a new
 // value means a new image, new Freight, and a visible change at every Stage
 // the promotion reaches.
-const defaultColor = "dodgerblue"
+const defaultColor = "violet"
 
 // failStage names the one Stage this build is sabotaged in. Empty -- the value
 // every real release carries -- means the build is healthy everywhere.
@@ -63,7 +63,7 @@ const defaultColor = "dodgerblue"
 // cannot catch, which is the only kind worth demonstrating a rollback for.
 //
 // Set by `make break STAGE=<stage>`; cleared by `make fix`.
-const failStage = ""
+const failStage = "prod-frappe"
 
 // baseCSS is deliberately minimal: layout, and sensible fallbacks for every
 // custom property a theme would set. A Stage with no theme renders black on
